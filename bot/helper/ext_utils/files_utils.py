@@ -93,8 +93,14 @@ async def clean_download(path):
 
 
 def clean_all():
-    aria2.remove_all(True)
-    get_qb_client().torrents_delete(torrent_hashes="all")
+    try:
+        aria2.remove_all(True)
+    except Exception:
+        pass
+    try:
+        get_qb_client().torrents_delete(torrent_hashes="all")
+    except Exception:
+        pass
     try:
         rmtree(DOWNLOAD_DIR, ignore_errors=True)
     except:
