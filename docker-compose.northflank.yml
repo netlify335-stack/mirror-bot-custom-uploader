@@ -1,0 +1,27 @@
+version: "3.9"
+
+# Northflank / container-platform friendly compose.
+# No config.env file bind — all settings come from the platform's env vars.
+# Copy of docker-compose.yml without the local-file bind for config.env.
+services:
+  app:
+    build: .
+    container_name: mirrorbot
+    command: bash start.sh
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "8080:8080"
+    volumes:
+      - app-downloads:/usr/src/app/downloads
+      - app-accounts:/usr/src/app/accounts
+      - app-rclone:/usr/src/app/rclone
+      - app-thumbnails:/usr/src/app/Thumbnails
+      - app-data:/usr/src/app/data
+
+volumes:
+  app-downloads:
+  app-accounts:
+  app-rclone:
+  app-thumbnails:
+  app-data:
