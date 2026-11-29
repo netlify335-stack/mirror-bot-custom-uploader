@@ -3,8 +3,16 @@ version: "3.9"
 services:
   app:
     build: .
+    container_name: mirrorbot
     command: bash start.sh
-    restart: on-failure
+    restart: unless-stopped
     ports:
       - "80:80"
       - "8080:8080"
+    volumes:
+      - ./config.env:/usr/src/app/config.env
+      - ./downloads:/usr/src/app/downloads
+      - ./accounts:/usr/src/app/accounts
+      - ./rclone:/usr/src/app/rclone
+      - ./Thumbnails:/usr/src/app/Thumbnails
+      - ./data:/usr/src/app/data

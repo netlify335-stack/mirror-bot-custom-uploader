@@ -1,0 +1,11 @@
+# Copy these lines into the Northflank service's "Environment variables" panel.
+# Replace the values in quotes with your own. One per line, format: KEY="value"
+BOT_TOKEN="your_bot_token_from_botfather"
+OWNER_ID="your_telegram_user_id"
+TELEGRAM_API="your_api_id_from_my_telegram_org"
+TELEGRAM_HASH="your_api_hash_from_my_telegram_org"
+GDRIVE_ID="your_google_drive_folder_id"
+DEFAULT_UPLOAD="gd"
+STATUS_UPDATE_INTERVAL="10"
+STATUS_LIMIT="10"
+DOWNLOAD_DIR="/usr/src/app/downloads/"
