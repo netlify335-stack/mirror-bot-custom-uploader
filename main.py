@@ -4,26 +4,37 @@ Altare entry point.
 Altare's Python runtime starts apps with:
     gunicorn main:app --bind 0.0.0.0:$PORT
 
-This module exposes a minimal Flask `app` for that health/port binding and
-supervises the actual mirror-leech Telegram bot (start.sh ->
+This module exposes:
+  - `/` and `/health`  -> JSON health response (keeps Altare's health check happy)
+  - `/logs`            -> live log viewer (supervisor + bot logging + raw output)
+
+and supervises the actual mirror-leech Telegram bot (start.sh ->
 update.py && python3 -m bot) as a background process, restarting it if it
-crashes.  All bot output goes to stdout so it shows up in Altare's logs
-prefixed naturally by the processes themselves.
+crashes.  Bot output is teed into log files so it can be inspected at
+/logs even when the platform hides runtime stdout.
 """
 
 import fcntl
+import html
 import os
 import shutil
 import subprocess
 import threading
 import time
+from datetime import datetime, timezone
 
-from flask import Flask, jsonify
+from flask import Flask, Response, jsonify
 
 app = Flask(__name__)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+LOG_DIR = os.path.join(BASE_DIR, "logs")
+SUPERVISOR_LOG = os.path.join(LOG_DIR, "supervisor.log")
+BOT_LOG = os.path.join(LOG_DIR, "bot.log")
+BOT_LOGGING_FILE = os.path.join(BASE_DIR, "log.txt")  # bot's own logging output
 LOCK_PATH = os.path.join(BASE_DIR, ".bot-supervisor.lock")
+
+os.makedirs(LOG_DIR, exist_ok=True)
 
 # tool -> apt package needed for the bot to run outside the Docker image
 REQUIRED_TOOLS = {
@@ -36,15 +47,28 @@ REQUIRED_TOOLS = {
     "unzip": "unzip",
 }
 
+_state = {
+    "bot_pid": None,
+    "bot_alive": False,
+    "last_exit": None,
+    "restarts": 0,
+    "phase": "starting",
+}
+
 
 def log(message: str) -> None:
-    print(f"[bot-supervisor] {message}", flush=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    line = f"{stamp} [bot-supervisor] {message}"
+    print(line, flush=True)
+    try:
+        with open(SUPERVISOR_LOG, "a") as fh:
+            fh.write(line + "\n")
+    except Exception:
+        pass
 
 
 def _run(cmd, timeout=600):
-    return subprocess.run(
-        cmd, capture_output=True, text=True, timeout=timeout
-    )
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
 
 
 def ensure_system_deps() -> None:
@@ -58,16 +82,15 @@ def ensure_system_deps() -> None:
         magic_ok = False
     if not magic_ok:
         missing.append("libmagic1")
-    # de-duplicate while keeping order
-    missing = list(dict.fromkeys(missing))
+    missing = list(dict.fromkeys(missing))  # de-duplicate, keep order
 
     if not missing:
         log("system dependencies: all present")
         return
 
-    log(f"missing system packages: {', '.join(missing)} — trying apt-get")
+    log(f"missing system packages: {', '.join(missing)} - trying apt-get")
     if not shutil.which("apt-get"):
-        log("apt-get not available — cannot install missing packages")
+        log("WARNING: apt-get not available - cannot install missing packages")
         return
 
     for prefix in ([], ["sudo", "-n"]):
@@ -85,7 +108,7 @@ def ensure_system_deps() -> None:
             log(f"apt-get install failed: {res.stderr[-400:]}")
         except Exception as exc:
             log(f"apt-get attempt failed: {exc}")
-    log("WARNING: could not install system packages — bot may fail to start")
+    log("WARNING: could not install system packages - bot may fail to start")
 
 
 def run_bot_forever() -> None:
@@ -97,6 +120,8 @@ def run_bot_forever() -> None:
         log("bot already supervised by another worker")
         return
 
+    _state["phase"] = "supervisor-running"
+
     # clean up any stale bot process left by a previous worker/deploy
     try:
         _run(["pkill", "-f", "python3 -m bot"], timeout=15)
@@ -104,41 +129,114 @@ def run_bot_forever() -> None:
     except Exception:
         pass
 
+    # fresh logs for this boot
+    for path in (SUPERVISOR_LOG, BOT_LOG):
+        try:
+            open(path, "w").close()
+        except Exception:
+            pass
+
+    log(f"supervisor started (pid={os.getpid()}, base={BASE_DIR})")
+
     ensure_system_deps()
 
     restarts = 0
     while restarts <= 15:
+        _state["phase"] = "bot-running"
         log("starting bot: bash start.sh")
+        # tee keeps a file copy for /logs while still forwarding to platform stdout
+        cmd = f"set -o pipefail; bash start.sh 2>&1 | tee -a {BOT_LOG}"
         try:
-            proc = subprocess.Popen(["bash", "start.sh"], cwd=BASE_DIR)
+            proc = subprocess.Popen(["bash", "-c", cmd], cwd=BASE_DIR)
         except OSError as exc:
             log(f"could not spawn start.sh: {exc}")
             restarts += 1
             time.sleep(10)
             continue
 
+        _state["bot_pid"] = proc.pid
+        _state["bot_alive"] = True
         returncode = proc.wait()
+        _state["bot_alive"] = False
+        _state["last_exit"] = returncode
         log(f"bot process exited with code {returncode}")
 
         if returncode == 0:
-            log("clean exit — supervisor stopping")
+            log("clean exit - supervisor stopping")
+            _state["phase"] = "stopped"
             return
 
         restarts += 1
+        _state["restarts"] = restarts
         if restarts > 15:
-            log("too many restarts — giving up. Fix the error above and redeploy.")
+            log("too many restarts - giving up. Fix the error in logs above and redeploy.")
+            _state["phase"] = "giving-up"
             return
         delay = min(60, 5 * restarts)
         log(f"restarting bot in {delay}s (attempt {restarts + 1}/16)")
+        _state["phase"] = "restarting"
         time.sleep(delay)
 
 
+log("main.py imported - starting supervisor thread")
 threading.Thread(
     target=run_bot_forever, daemon=True, name="bot-supervisor"
 ).start()
 
 
+def _tail(path: str, max_bytes: int = 200_000, max_lines: int = 500) -> str:
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            fh.seek(max(0, size - max_bytes))
+            data = fh.read().decode("utf-8", "replace")
+        lines = data.splitlines()[-max_lines:]
+        return "\n".join(lines)
+    except FileNotFoundError:
+        return f"(no log yet: {os.path.basename(path)})"
+
+
 @app.route("/")
 @app.route("/health")
 def health():
-    return jsonify(status="ok", service="mirror-leech-bot")
+    return jsonify(
+        status="ok",
+        service="mirror-leech-bot",
+        bot_alive=_state["bot_alive"],
+        bot_pid=_state["bot_pid"],
+        last_bot_exit=_state["last_exit"],
+        restarts=_state["restarts"],
+        phase=_state["phase"],
+    )
+
+
+@app.route("/logs")
+def logs_page():
+    supervisor = _tail(SUPERVISOR_LOG)
+    bot_logging = _tail(BOT_LOGGING_FILE)
+    bot_raw = _tail(BOT_LOG)
+    page = f"""<!doctype html>
+<html><head><meta charset="utf-8">
+<meta http-equiv="refresh" content="5">
+<title>mirror-bot logs</title>
+<style>
+body {{ background:#111; color:#ddd; font:13px/1.45 monospace; padding:16px; }}
+h2 {{ color:#6cf; margin:18px 0 6px; }}
+pre {{ white-space:pre-wrap; word-break:break-all; background:#000;
+       padding:10px; border-radius:6px; border:1px solid #333; }}
+.meta {{ color:#8c8; }}
+</style></head><body>
+<h2>&#128279; links</h2>
+<pre>https://mirror-bot-custom-uploader.go.altare.global/
+https://mirror-bot-custom-uploader.go.altare.global/health
+https://mirror-bot-custom-uploader.go.altare.global/logs   (this page)</pre>
+<h2>&#9881;&#65039; supervisor log</h2>
+<pre>{html.escape(supervisor)}</pre>
+<h2>&#128220; bot logging (log.txt)</h2>
+<pre>{html.escape(bot_logging)}</pre>
+<h2>&#128226; raw bot output (stdout/stderr)</h2>
+<pre>{html.escape(bot_raw)}</pre>
+<p class="meta">auto-refreshes every 5 seconds</p>
+</body></html>"""
+    return Response(page, mimetype="text/html")
