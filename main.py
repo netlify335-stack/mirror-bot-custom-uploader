@@ -17,10 +17,13 @@ crashes.  Bot output is teed into log files so it can be inspected at
 import fcntl
 import html
 import os
+import platform
 import shutil
 import subprocess
 import threading
 import time
+import urllib.request
+import zipfile
 from datetime import datetime, timezone
 
 from flask import Flask, Response, jsonify
@@ -29,6 +32,7 @@ app = Flask(__name__)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 LOG_DIR = os.path.join(BASE_DIR, "logs")
+BIN_DIR = os.path.join(BASE_DIR, "bin")
 SUPERVISOR_LOG = os.path.join(LOG_DIR, "supervisor.log")
 BOT_LOG = os.path.join(LOG_DIR, "bot.log")
 BOT_LOGGING_FILE = os.path.join(BASE_DIR, "log.txt")  # bot's own logging output
@@ -45,6 +49,16 @@ REQUIRED_TOOLS = {
     "ffmpeg": "ffmpeg",
     "git": "git",
     "unzip": "unzip",
+}
+
+# static, fully-static binaries for environments without root (user-space)
+ARIA2_URL = {
+    "x86_64": "https://github.com/abcfy2/aria2-static-build/releases/download/1.37.0/aria2-x86_64-linux-musl_static.zip",
+    "aarch64": "https://github.com/abcfy2/aria2-static-build/releases/download/1.37.0/aria2-aarch64-linux-musl_static.zip",
+}
+QBIT_URL = {
+    "x86_64": "https://github.com/userdocs/qbittorrent-nox-static/releases/download/release-5.3.1_v2.1.3/x86_64-qbittorrent-nox",
+    "aarch64": "https://github.com/userdocs/qbittorrent-nox-static/releases/download/release-5.3.1_v2.1.3/aarch64-qbittorrent-nox",
 }
 
 _state = {
@@ -111,6 +125,75 @@ def ensure_system_deps() -> None:
     log("WARNING: could not install system packages - bot may fail to start")
 
 
+def _download(url: str, dest: str, timeout: int = 240) -> bool:
+    last = None
+    for attempt in range(1, 4):
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as resp, open(
+                dest, "wb"
+            ) as out:
+                shutil.copyfileobj(resp, out)
+            return True
+        except Exception as exc:
+            last = exc
+            log(f"download attempt {attempt}/3 failed ({url}): {exc}")
+            time.sleep(3)
+    log(f"download failed: {url} -> {last}")
+    return False
+
+
+def ensure_static_bins() -> None:
+    """Download fully-static aria2c / qbittorrent-nox into ./bin (no root needed)."""
+    os.makedirs(BIN_DIR, exist_ok=True)
+    arch = platform.machine()
+    if arch in ("arm64", "AMD64", "amd64"):
+        arch = "x86_64" if arch in ("AMD64", "amd64") else "aarch64"
+
+    aria2c_path = os.path.join(BIN_DIR, "aria2c")
+    if not (shutil.which("aria2c") or os.path.isfile(aria2c_path)):
+        url = ARIA2_URL.get(arch)
+        if not url:
+            log(f"no static aria2 build for arch={arch}")
+        else:
+            log(f"downloading static aria2c for {arch} ...")
+            zip_path = os.path.join(BIN_DIR, "aria2.zip")
+            if _download(url, zip_path):
+                try:
+                    with zipfile.ZipFile(zip_path) as zf:
+                        member = next(
+                            (n for n in zf.namelist() if os.path.basename(n) == "aria2c"),
+                            None,
+                        )
+                        if member is None:
+                            log(f"aria2c not found inside zip: {zf.namelist()}")
+                        else:
+                            with zf.open(member) as src, open(aria2c_path, "wb") as dst:
+                                shutil.copyfileobj(src, dst)
+                            os.chmod(aria2c_path, 0o755)
+                            log("aria2c installed to bin/aria2c")
+                except Exception as exc:
+                    log(f"aria2 extract failed: {exc}")
+                finally:
+                    if os.path.exists(zip_path):
+                        os.remove(zip_path)
+
+    qbit_path = os.path.join(BIN_DIR, "qbittorrent-nox")
+    if not (shutil.which("qbittorrent-nox") or os.path.isfile(qbit_path)):
+        url = QBIT_URL.get(arch)
+        if not url:
+            log(f"no static qbittorrent-nox build for arch={arch}")
+        else:
+            log(f"downloading static qbittorrent-nox for {arch} ...")
+            if _download(url, qbit_path):
+                os.chmod(qbit_path, 0o755)
+                log("qbittorrent-nox installed to bin/qbittorrent-nox")
+
+    for tool in ("aria2c", "qbittorrent-nox"):
+        path_tool = os.path.join(BIN_DIR, tool)
+        ok = shutil.which(tool) or os.path.isfile(path_tool)
+        log(f"check {tool}: {'OK' if ok else 'MISSING'}")
+
+
 def run_bot_forever() -> None:
     # only one supervisor (gunicorn worker) may run the bot
     try:
@@ -139,6 +222,7 @@ def run_bot_forever() -> None:
     log(f"supervisor started (pid={os.getpid()}, base={BASE_DIR})")
 
     ensure_system_deps()
+    ensure_static_bins()
 
     restarts = 0
     while restarts <= 15:
@@ -146,8 +230,13 @@ def run_bot_forever() -> None:
         log("starting bot: bash start.sh")
         # tee keeps a file copy for /logs while still forwarding to platform stdout
         cmd = f"set -o pipefail; bash start.sh 2>&1 | tee -a {BOT_LOG}"
+        env = os.environ.copy()
+        env["PATH"] = BIN_DIR + os.pathsep + env.get("PATH", "")
+        env.setdefault("HOME", BASE_DIR)
         try:
-            proc = subprocess.Popen(["bash", "-c", cmd], cwd=BASE_DIR)
+            proc = subprocess.Popen(
+                ["bash", "-c", cmd], cwd=BASE_DIR, env=env
+            )
         except OSError as exc:
             log(f"could not spawn start.sh: {exc}")
             restarts += 1

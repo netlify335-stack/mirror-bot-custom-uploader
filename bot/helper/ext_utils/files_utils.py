@@ -1,6 +1,9 @@
 from aiofiles.os import remove, path as aiopath, listdir, rmdir
 from aioshutil import rmtree as aiormtree
-from magic import Magic
+try:
+    from magic import Magic
+except Exception:
+    Magic = None
 from os import walk, path as ospath, makedirs
 from re import split as re_split, I, search as re_search, escape
 from shutil import rmtree
@@ -165,6 +168,10 @@ def get_base_name(orig_path):
 
 
 def get_mime_type(file_path):
+    if Magic is None:
+        from mimetypes import guess_type
+
+        return guess_type(file_path)[0] or "text/plain"
     mime = Magic(mime=True)
     mime_type = mime.from_file(file_path)
     mime_type = mime_type or "text/plain"
