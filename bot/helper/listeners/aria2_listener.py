@@ -177,12 +177,15 @@ async def _onDownloadError(api, gid):
 
 
 def start_aria2_listener():
-    aria2.listen_to_notifications(
-        threaded=False,
-        on_download_start=_onDownloadStarted,
-        on_download_error=_onDownloadError,
-        on_download_stop=_onDownloadStopped,
-        on_download_complete=_onDownloadComplete,
-        on_bt_download_complete=_onBtDownloadComplete,
-        timeout=60,
-    )
+    try:
+        aria2.listen_to_notifications(
+            threaded=False,
+            on_download_start=_onDownloadStarted,
+            on_download_error=_onDownloadError,
+            on_download_stop=_onDownloadStopped,
+            on_download_complete=_onDownloadComplete,
+            on_bt_download_complete=_onBtDownloadComplete,
+            timeout=60,
+        )
+    except Exception as e:
+        LOGGER.warning(f"aria2 listener failed to start: {e}")
