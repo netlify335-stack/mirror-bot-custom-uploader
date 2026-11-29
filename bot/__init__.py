@@ -147,7 +147,7 @@ if not ospath.exists(".netrc"):
     with open(".netrc", "w"):
         pass
 run(
-    "chmod 600 .netrc && cp .netrc /root/.netrc && chmod +x aria-nox.sh && ./aria-nox.sh",
+    "chmod 600 .netrc && (cp .netrc /root/.netrc 2>/dev/null || true) && chmod +x aria-nox.sh && ./aria-nox.sh",
     shell=True,
 )
 

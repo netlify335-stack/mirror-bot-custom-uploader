@@ -19,6 +19,7 @@ import html
 import os
 import platform
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -194,6 +195,100 @@ def ensure_static_bins() -> None:
         log(f"check {tool}: {'OK' if ok else 'MISSING'}")
 
 
+def _port_open(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(1)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+def _spawn_detached(cmd, env) -> None:
+    try:
+        subprocess.Popen(
+            cmd,
+            cwd=BASE_DIR,
+            env=env,
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception as exc:
+        log(f"spawn failed for {cmd[0]}: {exc}")
+
+
+def start_download_daemons() -> None:
+    """Make sure aria2c (6800) and qbittorrent-nox (8090) are up before the bot.
+
+    The bot's own aria-nox.sh invocation is skipped in this environment
+    (its 'cp /root/.netrc' step fails without root and breaks the && chain),
+    so the supervisor owns the daemons instead.
+    """
+    if _port_open(6800) and _port_open(8090):
+        log("download daemons already running (aria2:6800, qbittorrent:8090)")
+        return
+
+    env = os.environ.copy()
+    env["PATH"] = BIN_DIR + os.pathsep + env.get("PATH", "")
+    env.setdefault("HOME", BASE_DIR)
+
+    log("starting aria2c + qbittorrent-nox (aria-nox.sh) ...")
+    # DEVNULL instead of pipes: daemonized children can hold pipe FDs open
+    try:
+        subprocess.Popen(
+            ["bash", os.path.join(BASE_DIR, "aria-nox.sh")],
+            cwd=BASE_DIR,
+            env=env,
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception as exc:
+        log(f"aria-nox.sh could not be spawned: {exc} - trying direct start")
+
+    waited = 0
+    did_fallback = False
+    while waited < 30:
+        aria_up = _port_open(6800)
+        qbit_up = _port_open(8090)
+        if aria_up and qbit_up:
+            log(f"daemons ready after ~{waited}s: aria2:6800 OK, qbittorrent:8090 OK")
+            return
+        if waited == 10 and not did_fallback:
+            did_fallback = True
+            if not aria_up:
+                log("aria2 still down - direct start fallback")
+                _spawn_detached(
+                    [
+                        os.path.join(BIN_DIR, "aria2c"),
+                        "--enable-rpc=true",
+                        "--rpc-listen-port=6800",
+                        "--max-concurrent-downloads=1000",
+                        "--split=10",
+                        "--daemon=true",
+                        "--continue=true",
+                        "--check-certificate=false",
+                        "--quiet=true",
+                    ],
+                    env,
+                )
+            if not qbit_up:
+                log("qbittorrent still down - direct start fallback")
+                _spawn_detached(
+                    [
+                        os.path.join(BIN_DIR, "qbittorrent-nox"),
+                        "-d",
+                        "--profile",
+                        BASE_DIR,
+                    ],
+                    env,
+                )
+        time.sleep(1)
+        waited += 1
+    log(
+        f"WARNING: daemons not ready after 30s "
+        f"(aria2:{_port_open(6800)}, qbit:{_port_open(8090)})"
+    )
+
+
 def run_bot_forever() -> None:
     # only one supervisor (gunicorn worker) may run the bot
     try:
@@ -227,6 +322,7 @@ def run_bot_forever() -> None:
     restarts = 0
     while restarts <= 15:
         _state["phase"] = "bot-running"
+        start_download_daemons()
         log("starting bot: bash start.sh")
         # tee keeps a file copy for /logs while still forwarding to platform stdout
         cmd = f"set -o pipefail; bash start.sh 2>&1 | tee -a {BOT_LOG}"
